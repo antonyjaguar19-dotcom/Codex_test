@@ -667,11 +667,10 @@ class TurnHandle:
         return self._client.turn_interrupt(self.thread_id, self.id)
 
     def stream(self) -> Iterator[Notification]:
-        # TODO: replace this client-wide experimental guard with per-turn event demux.
-        self._client.acquire_turn_consumer(self.id)
+        self._client.acquire_turn_consumer(self.thread_id, self.id)
         try:
             while True:
-                event = self._client.next_notification()
+                event = self._client.next_turn_notification(self.thread_id, self.id)
                 yield event
                 if (
                     event.method == "turn/completed"
@@ -680,7 +679,7 @@ class TurnHandle:
                 ):
                     break
         finally:
-            self._client.release_turn_consumer(self.id)
+            self._client.release_turn_consumer(self.thread_id, self.id)
 
     def run(self) -> AppServerTurn:
         completed: TurnCompletedNotification | None = None
@@ -721,11 +720,10 @@ class AsyncTurnHandle:
 
     async def stream(self) -> AsyncIterator[Notification]:
         await self._codex._ensure_initialized()
-        # TODO: replace this client-wide experimental guard with per-turn event demux.
-        self._codex._client.acquire_turn_consumer(self.id)
+        self._codex._client.acquire_turn_consumer(self.thread_id, self.id)
         try:
             while True:
-                event = await self._codex._client.next_notification()
+                event = await self._codex._client.next_turn_notification(self.thread_id, self.id)
                 yield event
                 if (
                     event.method == "turn/completed"
@@ -734,7 +732,7 @@ class AsyncTurnHandle:
                 ):
                     break
         finally:
-            self._codex._client.release_turn_consumer(self.id)
+            self._codex._client.release_turn_consumer(self.thread_id, self.id)
 
     async def run(self) -> AppServerTurn:
         completed: TurnCompletedNotification | None = None
