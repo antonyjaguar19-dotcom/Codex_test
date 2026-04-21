@@ -5,6 +5,10 @@
 //! the main event loop remains single-threaded.
 
 use super::*;
+use codex_app_server_protocol::MarketplaceAddParams;
+use codex_app_server_protocol::MarketplaceAddResponse;
+use codex_utils_absolute_path::AbsolutePathBuf;
+use std::path::Path;
 
 impl App {
     pub(super) fn fetch_mcp_inventory(
@@ -102,6 +106,28 @@ impl App {
                 .await
                 .map_err(|err| err.to_string());
             app_event_tx.send(AppEvent::PluginDetailLoaded { cwd, result });
+        });
+    }
+
+    pub(super) fn fetch_marketplace_add(
+        &mut self,
+        app_server: &AppServerSession,
+        cwd: PathBuf,
+        source: String,
+    ) {
+        let request_handle = app_server.request_handle();
+        let app_event_tx = self.app_event_tx.clone();
+        tokio::spawn(async move {
+            let cwd_for_event = cwd.clone();
+            let source_for_event = source.clone();
+            let result = fetch_marketplace_add(request_handle, cwd, source)
+                .await
+                .map_err(|err| format!("Failed to add marketplace: {err}"));
+            app_event_tx.send(AppEvent::MarketplaceAddLoaded {
+                cwd: cwd_for_event,
+                source: source_for_event,
+                result,
+            });
         });
     }
 
@@ -509,6 +535,45 @@ pub(super) async fn fetch_plugin_detail(
         .wrap_err("plugin/read failed in TUI")
 }
 
+pub(super) async fn fetch_marketplace_add(
+    request_handle: AppServerRequestHandle,
+    cwd: PathBuf,
+    source: String,
+) -> Result<MarketplaceAddResponse> {
+    let source = normalize_marketplace_add_source(cwd.as_path(), source);
+    let request_id = RequestId::String(format!("marketplace-add-{}", Uuid::new_v4()));
+    request_handle
+        .request_typed(ClientRequest::MarketplaceAdd {
+            request_id,
+            params: MarketplaceAddParams {
+                source,
+                ref_name: None,
+                sparse_paths: None,
+            },
+        })
+        .await
+        .wrap_err("marketplace/add failed in TUI")
+}
+
+fn normalize_marketplace_add_source(cwd: &Path, source: String) -> String {
+    if should_resolve_marketplace_source_against_cwd(&source) {
+        AbsolutePathBuf::resolve_path_against_base(&source, cwd)
+            .display()
+            .to_string()
+    } else {
+        source
+    }
+}
+
+fn should_resolve_marketplace_source_against_cwd(source: &str) -> bool {
+    source.starts_with("./")
+        || source.starts_with(".\\")
+        || source.starts_with("../")
+        || source.starts_with("..\\")
+        || source == "."
+        || source == ".."
+}
+
 pub(super) async fn fetch_plugin_install(
     request_handle: AppServerRequestHandle,
     marketplace_path: AbsolutePathBuf,
@@ -645,9 +710,48 @@ mod tests {
     use codex_protocol::mcp::Tool;
     use codex_utils_absolute_path::AbsolutePathBuf;
     use pretty_assertions::assert_eq;
+    use tempfile::tempdir;
 
     fn test_absolute_path(path: &str) -> AbsolutePathBuf {
         AbsolutePathBuf::try_from(PathBuf::from(path)).expect("absolute test path")
+    }
+
+    #[test]
+    fn normalize_marketplace_add_source_resolves_relative_local_paths_against_cwd() {
+        let cwd = tempdir().expect("tempdir");
+        let cwd = cwd.path();
+
+        assert_eq!(
+            normalize_marketplace_add_source(cwd, "./marketplace".to_string()),
+            AbsolutePathBuf::resolve_path_against_base("./marketplace", cwd)
+                .display()
+                .to_string()
+        );
+        assert_eq!(
+            normalize_marketplace_add_source(cwd, "../marketplace".to_string()),
+            AbsolutePathBuf::resolve_path_against_base("../marketplace", cwd)
+                .display()
+                .to_string()
+        );
+    }
+
+    #[test]
+    fn normalize_marketplace_add_source_leaves_non_relative_sources_unchanged() {
+        let cwd = tempdir().expect("tempdir");
+        let cwd = cwd.path();
+
+        assert_eq!(
+            normalize_marketplace_add_source(cwd, "owner/repo".to_string()),
+            "owner/repo"
+        );
+        assert_eq!(
+            normalize_marketplace_add_source(cwd, "~/marketplace".to_string()),
+            "~/marketplace"
+        );
+        assert_eq!(
+            normalize_marketplace_add_source(cwd, cwd.join("marketplace").display().to_string()),
+            cwd.join("marketplace").display().to_string()
+        );
     }
 
     #[test]
