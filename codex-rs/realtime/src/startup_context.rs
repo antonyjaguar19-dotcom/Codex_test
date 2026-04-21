@@ -1,41 +1,29 @@
-use crate::compact::content_items_to_text;
-use crate::event_mapping::is_contextual_user_message_content;
-use crate::session::session::Session;
 use chrono::Utc;
 use codex_exec_server::LOCAL_FS;
 use codex_git_utils::resolve_root_git_project_for_trust;
-use codex_protocol::models::ResponseItem;
-use codex_thread_store::ListThreadsParams;
-use codex_thread_store::SortDirection;
 use codex_thread_store::StoredThread;
-use codex_thread_store::ThreadSortKey;
-use codex_thread_store::ThreadStore;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_output_truncation::TruncationPolicy;
 use codex_utils_output_truncation::truncate_text;
-use dirs::home_dir;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::DirEntry;
 use std::io;
-use std::mem::take;
 use std::path::Path;
 use std::path::PathBuf;
 use tracing::debug;
 use tracing::info;
-use tracing::warn;
 
-const STARTUP_CONTEXT_HEADER: &str = "Startup context from Codex.\nThis is background context about recent work and machine/workspace layout. It may be incomplete or stale. Use it to inform responses, and do not repeat it back unless relevant.";
+pub const STARTUP_CONTEXT_HEADER: &str = "Startup context from Codex.\nThis is background context about recent work and machine/workspace layout. It may be incomplete or stale. Use it to inform responses, and do not repeat it back unless relevant.";
 const STARTUP_CONTEXT_OPEN_TAG: &str = "<startup_context>";
 const STARTUP_CONTEXT_CLOSE_TAG: &str = "</startup_context>";
-const CURRENT_THREAD_SECTION_TOKEN_BUDGET: usize = 1_200;
-const RECENT_WORK_SECTION_TOKEN_BUDGET: usize = 2_200;
-const WORKSPACE_SECTION_TOKEN_BUDGET: usize = 1_600;
-const NOTES_SECTION_TOKEN_BUDGET: usize = 300;
-pub(crate) const REALTIME_TURN_TOKEN_BUDGET: usize = 300;
-const MAX_RECENT_THREADS: usize = 40;
+pub const CURRENT_THREAD_SECTION_TOKEN_BUDGET: usize = 1_200;
+pub const RECENT_WORK_SECTION_TOKEN_BUDGET: usize = 2_200;
+pub const WORKSPACE_SECTION_TOKEN_BUDGET: usize = 1_600;
+pub const NOTES_SECTION_TOKEN_BUDGET: usize = 300;
+pub const REALTIME_TURN_TOKEN_BUDGET: usize = 300;
 const MAX_RECENT_WORK_GROUPS: usize = 8;
 const MAX_CURRENT_CWD_ASKS: usize = 8;
 const MAX_OTHER_CWD_ASKS: usize = 5;
@@ -56,17 +44,29 @@ const NOISY_DIR_NAMES: &[&str] = &[
     "target",
 ];
 
-pub(crate) async fn build_realtime_startup_context(
-    sess: &Session,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RealtimeStartupContextTurn {
+    pub user_messages: Vec<String>,
+    pub assistant_messages: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RealtimeStartupContext {
+    pub cwd: AbsolutePathBuf,
+    pub current_thread_turns: Vec<RealtimeStartupContextTurn>,
+    pub recent_threads: Vec<StoredThread>,
+    pub user_root: Option<PathBuf>,
+}
+
+pub async fn build_realtime_startup_context(
+    context: &RealtimeStartupContext,
     budget_tokens: usize,
 ) -> Option<String> {
-    let config = sess.get_config().await;
-    let cwd = config.cwd.clone();
-    let history = sess.clone_history().await;
-    let current_thread_section = build_current_thread_section(history.raw_items());
-    let recent_threads = load_recent_threads(sess).await;
-    let recent_work_section = build_recent_work_section(&cwd, &recent_threads).await;
-    let workspace_section = build_workspace_section_with_user_root(&cwd, home_dir()).await;
+    let current_thread_section = build_current_thread_section(&context.current_thread_turns);
+    let recent_work_section =
+        build_recent_work_section(&context.cwd, &context.recent_threads).await;
+    let workspace_section =
+        build_workspace_section_with_user_root(&context.cwd, context.user_root.clone()).await;
 
     if current_thread_section.is_none()
         && recent_work_section.is_none()
@@ -125,31 +125,80 @@ pub(crate) async fn build_realtime_startup_context(
     Some(context)
 }
 
-async fn load_recent_threads(sess: &Session) -> Vec<StoredThread> {
-    match sess
-        .services
-        .thread_store
-        .list_threads(ListThreadsParams {
-            page_size: MAX_RECENT_THREADS,
-            cursor: None,
-            sort_key: ThreadSortKey::UpdatedAt,
-            sort_direction: SortDirection::Desc,
-            allowed_sources: Vec::new(),
-            model_providers: None,
-            archived: false,
-            search_term: None,
-        })
-        .await
-    {
-        Ok(page) => page.items,
-        Err(err) => {
-            warn!("failed to load realtime startup threads from thread store: {err}");
-            Vec::new()
+pub fn build_current_thread_section(turns: &[RealtimeStartupContextTurn]) -> Option<String> {
+    if turns.is_empty() {
+        return None;
+    }
+
+    let mut lines = vec![
+        "Most recent user/assistant turns from this exact thread. Use them for continuity when responding.".to_string(),
+    ];
+    let mut remaining_budget =
+        CURRENT_THREAD_SECTION_TOKEN_BUDGET.saturating_sub(approx_token_count(&lines.join("\n")));
+    let mut retained_turn_count = 0;
+
+    for (index, turn) in turns.iter().rev().enumerate() {
+        if remaining_budget == 0 {
+            break;
         }
+
+        let mut turn_lines = Vec::new();
+        if index == 0 {
+            turn_lines.push("### Latest turn".to_string());
+        } else {
+            turn_lines.push(format!("### Previous turn {index}"));
+        }
+
+        if !turn.user_messages.is_empty() {
+            turn_lines.push("User:".to_string());
+            turn_lines.push(turn.user_messages.join("\n\n"));
+        }
+        if !turn.assistant_messages.is_empty() {
+            turn_lines.push(String::new());
+            turn_lines.push("Assistant:".to_string());
+            turn_lines.push(turn.assistant_messages.join("\n\n"));
+        }
+
+        let turn_budget = REALTIME_TURN_TOKEN_BUDGET.min(remaining_budget);
+        let turn_text = turn_lines.join("\n");
+        let turn_text = truncate_realtime_text_to_token_budget(&turn_text, turn_budget);
+        let turn_tokens = approx_token_count(&turn_text);
+        if turn_tokens == 0 {
+            continue;
+        }
+
+        lines.push(String::new());
+        lines.push(turn_text);
+        remaining_budget = remaining_budget.saturating_sub(turn_tokens);
+        retained_turn_count += 1;
+    }
+
+    (retained_turn_count > 0).then(|| lines.join("\n"))
+}
+
+pub fn truncate_realtime_text_to_token_budget(text: &str, budget_tokens: usize) -> String {
+    let mut truncation_budget = budget_tokens;
+    loop {
+        let candidate = truncate_text(text, TruncationPolicy::Tokens(truncation_budget));
+        let candidate_tokens = approx_token_count(&candidate);
+        if candidate_tokens <= budget_tokens {
+            break candidate;
+        }
+
+        let excess_tokens = candidate_tokens.saturating_sub(budget_tokens);
+        let next_budget = truncation_budget.saturating_sub(excess_tokens.max(1));
+        if next_budget == 0 {
+            let candidate = truncate_text(text, TruncationPolicy::Tokens(0));
+            if approx_token_count(&candidate) <= budget_tokens {
+                break candidate;
+            }
+            break String::new();
+        }
+        truncation_budget = next_budget;
     }
 }
 
-async fn build_recent_work_section(
+pub async fn build_recent_work_section(
     cwd: &AbsolutePathBuf,
     recent_threads: &[StoredThread],
 ) -> Option<String> {
@@ -203,124 +252,7 @@ async fn build_recent_work_section(
     (!sections.is_empty()).then(|| sections.join("\n\n"))
 }
 
-fn build_current_thread_section(items: &[ResponseItem]) -> Option<String> {
-    let mut turns = Vec::new();
-    let mut current_user = Vec::new();
-    let mut current_assistant = Vec::new();
-
-    for item in items {
-        match item {
-            ResponseItem::Message { role, content, .. } if role == "user" => {
-                if is_contextual_user_message_content(content) {
-                    continue;
-                }
-                let Some(text) = content_items_to_text(content)
-                    .map(|text| text.trim().to_string())
-                    .filter(|text| !text.is_empty())
-                else {
-                    continue;
-                };
-                if !current_user.is_empty() || !current_assistant.is_empty() {
-                    turns.push((take(&mut current_user), take(&mut current_assistant)));
-                }
-                current_user.push(text);
-            }
-            ResponseItem::Message { role, content, .. } if role == "assistant" => {
-                let Some(text) = content_items_to_text(content)
-                    .map(|text| text.trim().to_string())
-                    .filter(|text| !text.is_empty())
-                else {
-                    continue;
-                };
-                if current_user.is_empty() && current_assistant.is_empty() {
-                    continue;
-                }
-                current_assistant.push(text);
-            }
-            _ => {}
-        }
-    }
-
-    if !current_user.is_empty() || !current_assistant.is_empty() {
-        turns.push((current_user, current_assistant));
-    }
-
-    if turns.is_empty() {
-        return None;
-    }
-
-    let mut lines = vec![
-        "Most recent user/assistant turns from this exact thread. Use them for continuity when responding.".to_string(),
-    ];
-    let mut remaining_budget =
-        CURRENT_THREAD_SECTION_TOKEN_BUDGET.saturating_sub(approx_token_count(&lines.join("\n")));
-    let mut retained_turn_count = 0;
-
-    for (index, (user_messages, assistant_messages)) in turns.into_iter().rev().enumerate() {
-        if remaining_budget == 0 {
-            break;
-        }
-
-        let mut turn_lines = Vec::new();
-        if index == 0 {
-            turn_lines.push("### Latest turn".to_string());
-        } else {
-            turn_lines.push(format!("### Previous turn {index}"));
-        }
-
-        if !user_messages.is_empty() {
-            turn_lines.push("User:".to_string());
-            turn_lines.push(user_messages.join("\n\n"));
-        }
-        if !assistant_messages.is_empty() {
-            turn_lines.push(String::new());
-            turn_lines.push("Assistant:".to_string());
-            turn_lines.push(assistant_messages.join("\n\n"));
-        }
-
-        let turn_budget = REALTIME_TURN_TOKEN_BUDGET.min(remaining_budget);
-        let turn_text = turn_lines.join("\n");
-        let turn_text = truncate_realtime_text_to_token_budget(&turn_text, turn_budget);
-        let turn_tokens = approx_token_count(&turn_text);
-        if turn_tokens == 0 {
-            continue;
-        }
-
-        lines.push(String::new());
-        lines.push(turn_text);
-        remaining_budget = remaining_budget.saturating_sub(turn_tokens);
-        retained_turn_count += 1;
-    }
-
-    (retained_turn_count > 0).then(|| lines.join("\n"))
-}
-
-pub(crate) fn truncate_realtime_text_to_token_budget(text: &str, budget_tokens: usize) -> String {
-    let mut truncation_budget = budget_tokens;
-    loop {
-        let candidate = truncate_text(text, TruncationPolicy::Tokens(truncation_budget));
-        let candidate_tokens = approx_token_count(&candidate);
-        if candidate_tokens <= budget_tokens {
-            break candidate;
-        }
-
-        // The shared truncator adds its marker after choosing preserved
-        // content, so tighten the content budget until the rendered turn
-        // itself fits the per-turn cap.
-        let excess_tokens = candidate_tokens.saturating_sub(budget_tokens);
-        let next_budget = truncation_budget.saturating_sub(excess_tokens.max(1));
-        if next_budget == 0 {
-            let candidate = truncate_text(text, TruncationPolicy::Tokens(0));
-            if approx_token_count(&candidate) <= budget_tokens {
-                break candidate;
-            }
-            break String::new();
-        }
-        truncation_budget = next_budget;
-    }
-}
-
-async fn build_workspace_section_with_user_root(
+pub async fn build_workspace_section_with_user_root(
     cwd: &AbsolutePathBuf,
     user_root: Option<PathBuf>,
 ) -> Option<String> {
@@ -377,6 +309,31 @@ async fn build_workspace_section_with_user_root(
     }
 
     Some(lines.join("\n"))
+}
+
+pub fn format_section(title: &str, body: Option<String>, budget_tokens: usize) -> Option<String> {
+    let body = body?;
+    let body = body.trim();
+    if body.is_empty() {
+        return None;
+    }
+
+    let heading = format!("## {title}\n");
+    let body_budget = budget_tokens.saturating_sub(approx_token_count(&heading));
+    if body_budget == 0 {
+        return None;
+    }
+
+    let body = truncate_realtime_text_to_token_budget(body, body_budget);
+    if body.is_empty() {
+        return None;
+    }
+
+    Some(format!("{heading}{body}"))
+}
+
+pub fn format_startup_context_blob(body: &str) -> String {
+    format!("{STARTUP_CONTEXT_OPEN_TAG}\n{body}\n{STARTUP_CONTEXT_CLOSE_TAG}")
 }
 
 fn render_tree(root: &Path) -> Option<Vec<String>> {
@@ -445,31 +402,6 @@ fn read_sorted_entries(dir: &Path) -> io::Result<Vec<DirEntry>> {
 fn is_noisy_name(name: &OsStr) -> bool {
     let name = name.to_string_lossy();
     name.starts_with('.') || NOISY_DIR_NAMES.iter().any(|noisy| *noisy == name)
-}
-
-fn format_section(title: &str, body: Option<String>, budget_tokens: usize) -> Option<String> {
-    let body = body?;
-    let body = body.trim();
-    if body.is_empty() {
-        return None;
-    }
-
-    let heading = format!("## {title}\n");
-    let body_budget = budget_tokens.saturating_sub(approx_token_count(&heading));
-    if body_budget == 0 {
-        return None;
-    }
-
-    let body = truncate_realtime_text_to_token_budget(body, body_budget);
-    if body.is_empty() {
-        return None;
-    }
-
-    Some(format!("{heading}{body}"))
-}
-
-fn format_startup_context_blob(body: &str) -> String {
-    format!("{STARTUP_CONTEXT_OPEN_TAG}\n{body}\n{STARTUP_CONTEXT_CLOSE_TAG}")
 }
 
 async fn format_thread_group(
@@ -557,7 +489,3 @@ fn file_name_string(path: &Path) -> String {
 fn approx_token_count(text: &str) -> usize {
     text.len().div_ceil(APPROX_BYTES_PER_TOKEN)
 }
-
-#[cfg(test)]
-#[path = "realtime_context_tests.rs"]
-mod tests;
