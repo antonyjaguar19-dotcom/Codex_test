@@ -71,6 +71,8 @@ pub(crate) struct SessionConfiguration {
     pub(super) codex_home: AbsolutePathBuf,
     /// Optional user-facing name for the thread, updated during the session.
     pub(super) thread_name: Option<String>,
+    /// Sticky environments for turns that do not provide a turn-local override.
+    pub(super) environments: Option<Vec<TurnEnvironmentSelection>>,
 
     // TODO(pakrym): Remove config from here
     pub(super) original_config_do_not_use: Arc<Config>,
@@ -181,6 +183,9 @@ impl SessionConfiguration {
         if let Some(app_server_client_version) = updates.app_server_client_version.clone() {
             next_configuration.app_server_client_version = Some(app_server_client_version);
         }
+        if let Some(environments) = updates.environments.clone() {
+            next_configuration.environments = Some(environments);
+        }
         Ok(next_configuration)
     }
 }
@@ -199,6 +204,7 @@ pub(crate) struct SessionSettingsUpdate {
     pub(crate) personality: Option<Personality>,
     pub(crate) app_server_client_name: Option<String>,
     pub(crate) app_server_client_version: Option<String>,
+    pub(crate) environments: Option<Vec<TurnEnvironmentSelection>>,
 }
 
 pub(crate) struct AppServerClientMetadata {
@@ -851,9 +857,15 @@ impl Session {
             }
             InitialHistory::Cleared => codex_hooks::SessionStartSource::Clear,
         };
+        let should_persist_initial_environments =
+            !matches!(initial_history, InitialHistory::Resumed(_));
+        let initial_environments = session_configuration.environments.clone();
 
         // record_initial_history can emit events. We record only after the SessionConfiguredEvent is emitted.
         sess.record_initial_history(initial_history).await;
+        if should_persist_initial_environments && let Some(environments) = initial_environments {
+            sess.persist_sticky_environment_update(environments).await;
+        }
         sess.start_agent_identity_registration();
         {
             let mut state = sess.state.lock().await;

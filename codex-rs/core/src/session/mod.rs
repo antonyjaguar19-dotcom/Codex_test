@@ -110,6 +110,7 @@ use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::TurnContextItem;
 use codex_protocol::protocol::TurnContextNetworkItem;
+use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_protocol::protocol::W3cTraceContext;
 use codex_protocol::request_permissions::PermissionGrantScope;
 use codex_protocol::request_permissions::RequestPermissionProfile;
@@ -401,6 +402,7 @@ pub(crate) struct CodexSpawnArgs {
     pub(crate) inherited_exec_policy: Option<Arc<ExecPolicyManager>>,
     pub(crate) user_shell_override: Option<shell::Shell>,
     pub(crate) parent_trace: Option<W3cTraceContext>,
+    pub(crate) environments: Option<Vec<TurnEnvironmentSelection>>,
     pub(crate) analytics_events_client: Option<AnalyticsEventsClient>,
 }
 
@@ -455,6 +457,7 @@ impl Codex {
             user_shell_override,
             inherited_exec_policy,
             parent_trace: _,
+            environments,
             analytics_events_client,
         } = args;
         let (tx_sub, rx_sub) = async_channel::bounded(SUBMISSION_CHANNEL_CAPACITY);
@@ -587,6 +590,10 @@ impl Codex {
         } else {
             dynamic_tools
         };
+        let environments = environments.or_else(|| conversation_history.get_environments());
+        if let Some(environments) = environments.as_ref() {
+            Session::validate_turn_environment_selections(&environment_manager, environments)?;
+        }
 
         // TODO (aibrahim): Consolidate config.model and config.model_reasoning_effort into config.collaboration_mode
         // to avoid extracting these fields separately and constructing CollaborationMode here.
@@ -617,6 +624,7 @@ impl Codex {
             cwd: config.cwd.clone(),
             codex_home: config.codex_home.clone(),
             thread_name: None,
+            environments,
             original_config_do_not_use: Arc::clone(&config),
             metrics_service_name,
             app_server_client_name: None,
@@ -1180,6 +1188,7 @@ impl Session {
             InitialHistory::Resumed(resumed_history) => {
                 let rollout_items = resumed_history.history;
                 self.restore_persisted_agent_task(&rollout_items).await;
+                self.restore_persisted_environments(&rollout_items).await;
                 let previous_turn_settings = self
                     .apply_rollout_reconstruction(&turn_context, &rollout_items)
                     .await;
@@ -1218,6 +1227,7 @@ impl Session {
                 }
             }
             InitialHistory::Forked(rollout_items) => {
+                self.restore_persisted_environments(&rollout_items).await;
                 self.apply_rollout_reconstruction(&turn_context, &rollout_items)
                     .await;
 
