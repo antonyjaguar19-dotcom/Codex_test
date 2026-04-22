@@ -264,6 +264,7 @@ mod approval_requests;
 mod background_events;
 mod composer_submission;
 mod exec_flow;
+mod goal_menu;
 mod guardian;
 mod helpers;
 mod history_replay;
