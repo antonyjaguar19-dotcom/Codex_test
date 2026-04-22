@@ -229,6 +229,7 @@ impl Session {
         agent_control: AgentControl,
         environment_manager: Arc<EnvironmentManager>,
         analytics_events_client: Option<AnalyticsEventsClient>,
+        thread_store: Arc<dyn ThreadStore>,
     ) -> anyhow::Result<Arc<Self>> {
         debug!(
             "Configuring session: model={}; provider={:?}",
@@ -237,38 +238,16 @@ impl Session {
         );
         let forked_from_id = initial_history.forked_from_id();
 
-        let (conversation_id, rollout_params) = match &initial_history {
+        let event_persistence_mode = if session_configuration.persist_extended_history {
+            ThreadEventPersistenceMode::Extended
+        } else {
+            ThreadEventPersistenceMode::Limited
+        };
+        let conversation_id = match &initial_history {
             InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => {
-                let conversation_id = ThreadId::default();
-                (
-                    conversation_id,
-                    RolloutRecorderParams::new(
-                        conversation_id,
-                        forked_from_id,
-                        session_source,
-                        BaseInstructions {
-                            text: session_configuration.base_instructions.clone(),
-                        },
-                        session_configuration.dynamic_tools.clone(),
-                        if session_configuration.persist_extended_history {
-                            EventPersistenceMode::Extended
-                        } else {
-                            EventPersistenceMode::Limited
-                        },
-                    ),
-                )
+                ThreadId::default()
             }
-            InitialHistory::Resumed(resumed_history) => (
-                resumed_history.conversation_id,
-                RolloutRecorderParams::resume(
-                    resumed_history.rollout_path.clone(),
-                    if session_configuration.persist_extended_history {
-                        EventPersistenceMode::Extended
-                    } else {
-                        EventPersistenceMode::Limited
-                    },
-                ),
-            ),
+            InitialHistory::Resumed(resumed_history) => resumed_history.conversation_id,
         };
         let window_generation = match &initial_history {
             InitialHistory::Resumed(resumed_history) => u64::try_from(
@@ -281,37 +260,60 @@ impl Session {
             .unwrap_or(u64::MAX),
             InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => 0,
         };
-        let state_builder = match &initial_history {
-            InitialHistory::Resumed(resumed) => metadata::builder_from_items(
-                resumed.history.as_slice(),
-                resumed.rollout_path.as_path(),
-            ),
-            InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => None,
-        };
-
         // Kick off independent async setup tasks in parallel to reduce startup latency.
         //
-        // - initialize RolloutRecorder with new or resumed session info
+        // - initialize thread persistence with new or resumed session info
         // - perform default shell discovery
         // - load history metadata (skipped for subagents)
-        let rollout_fut = async {
+        let thread_persistence_fut = async {
             if config.ephemeral {
-                Ok::<_, anyhow::Error>((None, None))
+                Ok::<_, anyhow::Error>(false)
             } else {
-                let state_db_ctx = state_db::init(&config).await;
-                let rollout_recorder = RolloutRecorder::new(
-                    &config,
-                    rollout_params,
-                    state_db_ctx.clone(),
-                    state_builder.clone(),
-                )
-                .await?;
-                Ok((Some(rollout_recorder), state_db_ctx))
+                match &initial_history {
+                    InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => {
+                        thread_store
+                            .create_thread(CreateThreadParams {
+                                thread_id: conversation_id,
+                                forked_from_id,
+                                source: session_source,
+                                base_instructions: BaseInstructions {
+                                    text: session_configuration.base_instructions.clone(),
+                                },
+                                dynamic_tools: session_configuration.dynamic_tools.clone(),
+                                event_persistence_mode,
+                            })
+                            .await?;
+                    }
+                    InitialHistory::Resumed(resumed_history) => {
+                        thread_store
+                            .resume_thread(ResumeThreadParams {
+                                thread_id: resumed_history.conversation_id,
+                                rollout_path: Some(resumed_history.rollout_path.clone()),
+                                history: Some(resumed_history.history.clone()),
+                                include_archived: true,
+                                event_persistence_mode,
+                            })
+                            .await?;
+                    }
+                };
+                Ok(true)
             }
         }
         .instrument(info_span!(
-            "session_init.rollout",
-            otel.name = "session_init.rollout",
+            "session_init.thread_persistence",
+            otel.name = "session_init.thread_persistence",
+            session_init.ephemeral = config.ephemeral,
+        ));
+        let state_db_fut = async {
+            if config.ephemeral {
+                None
+            } else {
+                state_db::init(&config).await
+            }
+        }
+        .instrument(info_span!(
+            "session_init.state_db",
+            otel.name = "session_init.state_db",
             session_init.ephemeral = config.ephemeral,
         ));
 
@@ -353,18 +355,32 @@ impl Session {
 
         // Join all independent futures.
         let (
-            rollout_recorder_and_state_db,
+            thread_persistence_result,
+            state_db_ctx,
             (history_log_id, history_entry_count),
             (auth, mcp_servers, auth_statuses),
-        ) = tokio::join!(rollout_fut, history_meta_fut, auth_and_mcp_fut);
+        ) = tokio::join!(
+            thread_persistence_fut,
+            state_db_fut,
+            history_meta_fut,
+            auth_and_mcp_fut
+        );
 
-        let (rollout_recorder, state_db_ctx) = rollout_recorder_and_state_db.map_err(|e| {
-            error!("failed to initialize rollout recorder: {e:#}");
+        let thread_persistence_enabled = thread_persistence_result.map_err(|e| {
+            error!("failed to initialize thread persistence: {e:#}");
             e
         })?;
-        let rollout_path = rollout_recorder
-            .as_ref()
-            .map(|rec| rec.rollout_path().to_path_buf());
+        let rollout_path = if thread_persistence_enabled {
+            discard_thread_after_failed_session_init_on_error(
+                thread_persistence_enabled,
+                conversation_id,
+                &thread_store,
+                local_live_rollout_path(&thread_store, conversation_id).await,
+            )
+            .await?
+        } else {
+            None
+        };
 
         let mut post_session_configured_events = Vec::<Event>::new();
 
@@ -492,18 +508,30 @@ impl Session {
         {
             user_shell_override
         } else if use_zsh_fork_shell {
-            let zsh_path = config.zsh_path.as_ref().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "zsh fork feature enabled, but `zsh_path` is not configured; set `zsh_path` in config.toml"
-                )
-            })?;
+            let zsh_path = discard_thread_after_failed_session_init_on_error(
+                thread_persistence_enabled,
+                conversation_id,
+                &thread_store,
+                config.zsh_path.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "zsh fork feature enabled, but `zsh_path` is not configured; set `zsh_path` in config.toml"
+                    )
+                }),
+            )
+            .await?;
             let zsh_path = zsh_path.to_path_buf();
-            shell::get_shell(shell::ShellType::Zsh, Some(&zsh_path)).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "zsh fork feature enabled, but zsh_path `{}` is not usable; set `zsh_path` to a valid zsh executable",
-                    zsh_path.display()
-                )
-            })?
+            discard_thread_after_failed_session_init_on_error(
+                thread_persistence_enabled,
+                conversation_id,
+                &thread_store,
+                shell::get_shell(shell::ShellType::Zsh, Some(&zsh_path)).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "zsh fork feature enabled, but zsh_path `{}` is not usable; set `zsh_path` to a valid zsh executable",
+                        zsh_path.display()
+                    )
+                }),
+            )
+            .await?
         } else {
             shell::default_user_shell()
         };
@@ -574,22 +602,29 @@ impl Session {
         let (network_proxy, session_network_proxy) =
             if let Some(spec) = config.permissions.network.as_ref() {
                 let current_exec_policy = exec_policy.current();
-                let (network_proxy, session_network_proxy) = Self::start_managed_network_proxy(
-                    spec,
-                    current_exec_policy.as_ref(),
-                    config.permissions.sandbox_policy.get(),
-                    network_policy_decider.as_ref().map(Arc::clone),
-                    blocked_request_observer.as_ref().map(Arc::clone),
-                    managed_network_requirements_configured,
-                    network_proxy_audit_metadata,
-                )
-                .instrument(info_span!(
-                    "session_init.network_proxy",
-                    otel.name = "session_init.network_proxy",
-                    session_init.managed_network_requirements_enabled =
-                        managed_network_requirements_enabled,
-                ))
-                .await?;
+                let (network_proxy, session_network_proxy) =
+                    discard_thread_after_failed_session_init_on_error(
+                        thread_persistence_enabled,
+                        conversation_id,
+                        &thread_store,
+                        Self::start_managed_network_proxy(
+                            spec,
+                            current_exec_policy.as_ref(),
+                            config.permissions.sandbox_policy.get(),
+                            network_policy_decider.as_ref().map(Arc::clone),
+                            blocked_request_observer.as_ref().map(Arc::clone),
+                            managed_network_requirements_configured,
+                            network_proxy_audit_metadata,
+                        )
+                        .instrument(info_span!(
+                            "session_init.network_proxy",
+                            otel.name = "session_init.network_proxy",
+                            session_init.managed_network_requirements_enabled =
+                                managed_network_requirements_enabled,
+                        ))
+                        .await,
+                    )
+                    .await?;
                 (Some(network_proxy), Some(session_network_proxy))
             } else {
                 (None, None)
@@ -615,7 +650,13 @@ impl Session {
             });
         }
 
-        let installation_id = resolve_installation_id(&config.codex_home).await?;
+        let installation_id = discard_thread_after_failed_session_init_on_error(
+            thread_persistence_enabled,
+            conversation_id,
+            &thread_store,
+            resolve_installation_id(&config.codex_home).await,
+        )
+        .await?;
         let analytics_events_client = analytics_events_client.unwrap_or_else(|| {
             AnalyticsEventsClient::new(
                 Arc::clone(&auth_manager),
@@ -643,7 +684,6 @@ impl Session {
             main_execve_wrapper_exe: config.main_execve_wrapper_exe.clone(),
             analytics_events_client,
             hooks,
-            rollout: Mutex::new(rollout_recorder),
             user_shell: Arc::new(default_shell),
             shell_snapshot_tx,
             show_raw_agent_reasoning: config.show_raw_agent_reasoning,
@@ -661,7 +701,8 @@ impl Session {
             network_proxy,
             network_approval: Arc::clone(&network_approval),
             state_db: state_db_ctx.clone(),
-            thread_store: LocalThreadStore::new(RolloutConfig::from_view(config.as_ref())),
+            thread_persistence_enabled,
+            thread_store: Arc::clone(&thread_store),
             model_client: ModelClient::new(
                 Some(Arc::clone(&auth_manager)),
                 conversation_id,
@@ -817,9 +858,13 @@ impl Session {
                     .map(|failure| format!("{}: {}", failure.server, failure.error))
                     .collect::<Vec<_>>()
                     .join("; ");
-                return Err(anyhow::anyhow!(
-                    "required MCP servers failed to initialize: {details}"
-                ));
+                discard_thread_after_failed_session_init(
+                    thread_persistence_enabled,
+                    conversation_id,
+                    &thread_store,
+                )
+                .await;
+                anyhow::bail!("required MCP servers failed to initialize: {details}");
             }
         }
         sess.schedule_startup_prewarm(session_configuration.base_instructions.clone())
@@ -847,4 +892,51 @@ impl Session {
 
         Ok(sess)
     }
+}
+
+async fn discard_thread_after_failed_session_init(
+    thread_persistence_enabled: bool,
+    thread_id: ThreadId,
+    thread_store: &Arc<dyn ThreadStore>,
+) {
+    if thread_persistence_enabled && let Err(err) = thread_store.discard_thread(thread_id).await {
+        warn!("failed to discard thread persistence for failed session init: {err}");
+    }
+}
+
+async fn discard_thread_after_failed_session_init_on_error<T, E>(
+    thread_persistence_enabled: bool,
+    thread_id: ThreadId,
+    thread_store: &Arc<dyn ThreadStore>,
+    result: Result<T, E>,
+) -> anyhow::Result<T>
+where
+    E: Into<anyhow::Error>,
+{
+    match result {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            discard_thread_after_failed_session_init(
+                thread_persistence_enabled,
+                thread_id,
+                thread_store,
+            )
+            .await;
+            Err(err.into())
+        }
+    }
+}
+
+async fn local_live_rollout_path(
+    thread_store: &Arc<dyn ThreadStore>,
+    thread_id: ThreadId,
+) -> anyhow::Result<Option<PathBuf>> {
+    let Some(local_store) = thread_store.as_any().downcast_ref::<LocalThreadStore>() else {
+        anyhow::bail!("rollout path is only available for the local thread store");
+    };
+    local_store
+        .live_rollout_path(thread_id)
+        .await
+        .map(Some)
+        .map_err(anyhow::Error::from)
 }
