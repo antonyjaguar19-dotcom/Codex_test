@@ -25,16 +25,20 @@ use crate::guardian::guardian_timeout_message;
 use crate::guardian::new_guardian_review_id;
 use crate::guardian::review_approval_request;
 use crate::guardian::routes_approval_to_guardian;
+use crate::hook_runtime::run_permission_request_hooks;
 use crate::mcp_openai_file::rewrite_mcp_tool_arguments_for_openai_files;
 use crate::mcp_tool_approval_templates::RenderedMcpToolApprovalParam;
 use crate::mcp_tool_approval_templates::render_mcp_tool_approval_template;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
+use crate::tools::hook_names::HookToolName;
+use crate::tools::sandboxing::PermissionRequestPayload;
 use codex_analytics::AppInvocation;
 use codex_analytics::InvocationType;
 use codex_analytics::build_track_events_context;
 use codex_config::types::AppToolApproval;
 use codex_features::Feature;
+use codex_hooks::PermissionRequestDecision;
 use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
 use codex_mcp::SandboxState;
 use codex_mcp::declared_openai_file_input_param_names;
@@ -59,6 +63,7 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use rmcp::model::ToolAnnotations;
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value as JsonValue;
 use std::sync::Arc;
 use toml_edit::value;
 use tracing::Instrument;
@@ -78,7 +83,7 @@ pub(crate) async fn handle_mcp_tool_call(
     server: String,
     tool_name: String,
     arguments: String,
-) -> CallToolResult {
+) -> HandledMcpToolCall {
     // Parse the `arguments` as JSON. An empty string is OK, but invalid JSON
     // is not.
     let arguments_value = if arguments.trim().is_empty() {
@@ -88,7 +93,10 @@ pub(crate) async fn handle_mcp_tool_call(
             Ok(value) => Some(value),
             Err(e) => {
                 error!("failed to parse tool call arguments: {e}");
-                return CallToolResult::from_error_text(format!("err: {e}"));
+                return HandledMcpToolCall {
+                    result: CallToolResult::from_error_text(format!("err: {e}")),
+                    tool_input: JsonValue::Object(serde_json::Map::new()),
+                };
             }
         }
     };
@@ -144,7 +152,11 @@ pub(crate) async fn handle_mcp_tool_call(
             /*inc*/ 1,
             &[("status", status)],
         );
-        return CallToolResult::from_result(result);
+        return HandledMcpToolCall {
+            result: CallToolResult::from_result(result),
+            tool_input: arguments_value
+                .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
+        };
     }
     let request_meta =
         build_mcp_tool_call_request_meta(turn_context.as_ref(), &server, metadata.as_ref());
@@ -179,7 +191,7 @@ pub(crate) async fn handle_mcp_tool_call(
     )
     .await
     {
-        let (result, call_duration) = match decision {
+        let result = match decision {
             McpToolApprovalDecision::Accept
             | McpToolApprovalDecision::AcceptForSession
             | McpToolApprovalDecision::AcceptAndRemember => {
@@ -220,7 +232,10 @@ pub(crate) async fn handle_mcp_tool_call(
                     invocation,
                     mcp_app_resource_uri: mcp_app_resource_uri.clone(),
                     duration,
-                    result: result.clone(),
+                    result: result
+                        .as_ref()
+                        .map(|result| result.result.clone())
+                        .map_err(Clone::clone),
                 });
                 notify_mcp_tool_call_event(
                     sess.as_ref(),
@@ -235,54 +250,55 @@ pub(crate) async fn handle_mcp_tool_call(
                     &tool_name,
                 )
                 .await;
-                (result, Some(duration))
+                let status = if result.is_ok() { "ok" } else { "error" };
+                emit_mcp_call_metrics(
+                    turn_context.as_ref(),
+                    status,
+                    &tool_name,
+                    connector_id.as_deref(),
+                    connector_name.as_deref(),
+                    Some(duration),
+                );
+
+                return build_handled_mcp_tool_call(result, arguments_value);
             }
             McpToolApprovalDecision::Decline { message } => {
                 let message = message.unwrap_or_else(|| "user rejected MCP tool call".to_string());
-                (
-                    notify_mcp_tool_call_skip(
-                        sess.as_ref(),
-                        turn_context.as_ref(),
-                        &call_id,
-                        invocation,
-                        mcp_app_resource_uri.clone(),
-                        message,
-                        /*already_started*/ true,
-                    )
-                    .await,
-                    None,
+                notify_mcp_tool_call_skip(
+                    sess.as_ref(),
+                    turn_context.as_ref(),
+                    &call_id,
+                    invocation,
+                    mcp_app_resource_uri.clone(),
+                    message,
+                    /*already_started*/ true,
                 )
+                .await
             }
             McpToolApprovalDecision::Cancel => {
                 let message = "user cancelled MCP tool call".to_string();
-                (
-                    notify_mcp_tool_call_skip(
-                        sess.as_ref(),
-                        turn_context.as_ref(),
-                        &call_id,
-                        invocation,
-                        mcp_app_resource_uri.clone(),
-                        message,
-                        /*already_started*/ true,
-                    )
-                    .await,
-                    None,
+                notify_mcp_tool_call_skip(
+                    sess.as_ref(),
+                    turn_context.as_ref(),
+                    &call_id,
+                    invocation,
+                    mcp_app_resource_uri.clone(),
+                    message,
+                    /*already_started*/ true,
                 )
+                .await
             }
             McpToolApprovalDecision::BlockedBySafetyMonitor(message) => {
-                (
-                    notify_mcp_tool_call_skip(
-                        sess.as_ref(),
-                        turn_context.as_ref(),
-                        &call_id,
-                        invocation,
-                        mcp_app_resource_uri.clone(),
-                        message,
-                        /*already_started*/ true,
-                    )
-                    .await,
-                    None,
+                notify_mcp_tool_call_skip(
+                    sess.as_ref(),
+                    turn_context.as_ref(),
+                    &call_id,
+                    invocation,
+                    mcp_app_resource_uri.clone(),
+                    message,
+                    /*already_started*/ true,
                 )
+                .await
             }
         };
 
@@ -293,10 +309,14 @@ pub(crate) async fn handle_mcp_tool_call(
             &tool_name,
             connector_id.as_deref(),
             connector_name.as_deref(),
-            call_duration,
+            /*duration*/ None,
         );
 
-        return CallToolResult::from_result(result);
+        return HandledMcpToolCall {
+            result: CallToolResult::from_result(result),
+            tool_input: arguments_value
+                .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
+        };
     }
 
     maybe_mark_thread_memory_mode_polluted(sess.as_ref(), turn_context.as_ref()).await;
@@ -336,7 +356,10 @@ pub(crate) async fn handle_mcp_tool_call(
         invocation,
         mcp_app_resource_uri,
         duration,
-        result: result.clone(),
+        result: result
+            .as_ref()
+            .map(|result| result.result.clone())
+            .map_err(Clone::clone),
     });
 
     notify_mcp_tool_call_event(
@@ -357,7 +380,33 @@ pub(crate) async fn handle_mcp_tool_call(
         Some(duration),
     );
 
-    CallToolResult::from_result(result)
+    build_handled_mcp_tool_call(result, arguments_value)
+}
+
+pub(crate) struct HandledMcpToolCall {
+    pub(crate) result: CallToolResult,
+    pub(crate) tool_input: JsonValue,
+}
+
+struct ExecutedMcpToolCall {
+    result: CallToolResult,
+    arguments: Option<JsonValue>,
+}
+
+fn build_handled_mcp_tool_call(
+    result: Result<ExecutedMcpToolCall, String>,
+    fallback_arguments: Option<JsonValue>,
+) -> HandledMcpToolCall {
+    let tool_input = result
+        .as_ref()
+        .ok()
+        .and_then(|result| result.arguments.clone())
+        .or(fallback_arguments)
+        .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new()));
+    HandledMcpToolCall {
+        result: CallToolResult::from_result(result.map(|result| result.result)),
+        tool_input,
+    }
 }
 
 fn emit_mcp_call_metrics(
@@ -466,10 +515,10 @@ async fn execute_mcp_tool_call(
     turn_context: &TurnContext,
     server: &str,
     tool_name: &str,
-    arguments_value: Option<serde_json::Value>,
+    arguments_value: Option<JsonValue>,
     metadata: Option<&McpToolApprovalMetadata>,
-    request_meta: Option<serde_json::Value>,
-) -> Result<CallToolResult, String> {
+    request_meta: Option<JsonValue>,
+) -> Result<ExecutedMcpToolCall, String> {
     let rewritten_arguments = rewrite_mcp_tool_arguments_for_openai_files(
         sess,
         turn_context,
@@ -477,6 +526,7 @@ async fn execute_mcp_tool_call(
         metadata.and_then(|metadata| metadata.openai_file_input_params.as_deref()),
     )
     .await?;
+    let arguments = rewritten_arguments.clone();
     let request_meta =
         with_mcp_tool_call_thread_id_meta(request_meta, &sess.conversation_id.to_string());
     let request_meta =
@@ -487,13 +537,14 @@ async fn execute_mcp_tool_call(
         .call_tool(server, tool_name, rewritten_arguments, request_meta)
         .await
         .map_err(|e| format!("tool call error: {e:?}"))?;
-    sanitize_mcp_tool_result_for_model(
+    let result = sanitize_mcp_tool_result_for_model(
         turn_context
             .model_info
             .input_modalities
             .contains(&InputModality::Image),
         Ok(result),
-    )
+    )?;
+    Ok(ExecutedMcpToolCall { result, arguments })
 }
 
 #[expect(
@@ -654,6 +705,7 @@ pub(crate) struct McpToolApprovalMetadata {
     connector_description: Option<String>,
     tool_title: Option<String>,
     tool_description: Option<String>,
+    model_tool_name: String,
     mcp_app_resource_uri: Option<String>,
     codex_apps_meta: Option<serde_json::Map<String, serde_json::Value>>,
     openai_file_input_params: Option<Vec<String>>,
@@ -863,6 +915,34 @@ async fn maybe_request_mcp_tool_approval(
     {
         return Some(McpToolApprovalDecision::Accept);
     }
+
+    if let Some(metadata) = metadata {
+        match run_permission_request_hooks(
+            sess,
+            turn_context,
+            call_id,
+            PermissionRequestPayload {
+                tool_name: HookToolName::new(metadata.model_tool_name.clone()),
+                tool_input: invocation
+                    .arguments
+                    .clone()
+                    .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
+            },
+        )
+        .await
+        {
+            Some(PermissionRequestDecision::Allow) => {
+                return Some(McpToolApprovalDecision::Accept);
+            }
+            Some(PermissionRequestDecision::Deny { message }) => {
+                return Some(McpToolApprovalDecision::Decline {
+                    message: Some(message),
+                });
+            }
+            None => {}
+        }
+    }
+
     let tool_call_mcp_elicitation_enabled = turn_context
         .config
         .features
@@ -1142,6 +1222,8 @@ pub(crate) async fn lookup_mcp_tool_metadata(
         None
     };
 
+    let model_tool_name = tool_info.canonical_tool_name().display();
+
     Some(McpToolApprovalMetadata {
         annotations: tool_info.tool.annotations,
         connector_id: tool_info.connector_id,
@@ -1149,6 +1231,7 @@ pub(crate) async fn lookup_mcp_tool_metadata(
         connector_description,
         tool_title: tool_info.tool.title,
         tool_description: tool_info.tool.description.map(std::borrow::Cow::into_owned),
+        model_tool_name,
         mcp_app_resource_uri: get_mcp_app_resource_uri(tool_info.tool.meta.as_deref()),
         codex_apps_meta: tool_info
             .tool
