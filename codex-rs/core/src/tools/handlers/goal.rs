@@ -5,6 +5,7 @@
 //! the existing goal complete.
 
 use crate::function_tool::FunctionCallError;
+use crate::goals::BudgetLimitSteering;
 use crate::goals::CreateGoalRequest;
 use crate::goals::SetGoalRequest;
 use crate::session::session::Session;
@@ -156,6 +157,10 @@ async fn handle_update_goal(
                 .to_string(),
         ));
     }
+    session
+        .account_thread_goal_progress(turn_context, BudgetLimitSteering::Suppressed)
+        .await
+        .map_err(|err| FunctionCallError::RespondToModel(format_goal_error(err)))?;
     let goal = session
         .set_thread_goal(
             turn_context,

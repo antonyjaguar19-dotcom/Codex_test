@@ -26,8 +26,9 @@ impl CodexMessageProcessor {
                 return;
             }
         };
-        let rollout_path = match self.thread_manager.get_thread(thread_id).await {
-            Ok(thread) => match thread.rollout_path() {
+        let running_thread = self.thread_manager.get_thread(thread_id).await.ok();
+        let rollout_path = match running_thread.as_ref() {
+            Some(thread) => match thread.rollout_path() {
                 Some(path) => path,
                 None => {
                     self.send_invalid_request_error(
@@ -38,7 +39,7 @@ impl CodexMessageProcessor {
                     return;
                 }
             },
-            Err(_) => {
+            None => {
                 match find_thread_path_by_id_str(&self.config.codex_home, &thread_id.to_string())
                     .await
                 {
@@ -72,6 +73,10 @@ impl CodexMessageProcessor {
             /*new_thread_memory_mode*/ None,
         )
         .await;
+
+        if let Some(thread) = running_thread.as_ref() {
+            thread.prepare_external_goal_mutation().await;
+        }
 
         let listener_command_tx = {
             let thread_state = self.thread_state_manager.thread_state(thread_id).await;
@@ -162,6 +167,7 @@ impl CodexMessageProcessor {
                 return;
             }
         };
+        let goal_status = goal.status;
         let goal = api_thread_goal_from_state(goal);
         self.outgoing
             .send_response(
@@ -171,6 +177,9 @@ impl CodexMessageProcessor {
             .await;
         self.emit_thread_goal_updated_ordered(thread_id, goal, listener_command_tx)
             .await;
+        if let Some(thread) = running_thread.as_ref() {
+            thread.apply_external_goal_set(goal_status).await;
+        }
     }
 
     pub(super) async fn thread_goal_get(
@@ -284,6 +293,10 @@ impl CodexMessageProcessor {
         )
         .await;
 
+        if let Some(thread) = running_thread.as_ref() {
+            thread.prepare_external_goal_mutation().await;
+        }
+
         let listener_command_tx = {
             let thread_state = self.thread_state_manager.thread_state(thread_id).await;
             let thread_state = thread_state.lock().await;
@@ -297,6 +310,10 @@ impl CodexMessageProcessor {
                 return;
             }
         };
+
+        if cleared && let Some(thread) = running_thread.as_ref() {
+            thread.apply_external_goal_clear().await;
+        }
 
         self.outgoing
             .send_response(request_id, ThreadGoalClearResponse { cleared })

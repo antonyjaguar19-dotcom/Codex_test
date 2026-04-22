@@ -1,5 +1,6 @@
 mod compact;
 mod ghost_snapshot;
+mod goal_continuation;
 mod regular;
 mod review;
 mod undo;
@@ -271,6 +272,9 @@ impl Session {
 
         let queued_response_items = self.take_queued_response_items_for_next_turn().await;
         let mailbox_items = self.get_pending_input().await;
+        if !input.is_empty() || !queued_response_items.is_empty() || !mailbox_items.is_empty() {
+            self.reset_thread_goal_continuation_suppression();
+        }
         let turn_state = {
             let mut active = self.active_turn.lock().await;
             let turn = active.get_or_insert_with(ActiveTurn::default);
@@ -279,7 +283,7 @@ impl Session {
         };
         {
             let mut turn_state = turn_state.lock().await;
-            turn_state.token_usage_at_turn_start = token_usage_at_turn_start;
+            turn_state.token_usage_at_turn_start = token_usage_at_turn_start.clone();
             for item in queued_response_items {
                 turn_state.push_pending_input(item);
             }
@@ -287,7 +291,8 @@ impl Session {
                 turn_state.push_pending_input(item);
             }
         }
-
+        self.mark_thread_goal_turn_started(turn_context.as_ref(), token_usage_at_turn_start)
+            .await;
         let mut active = self.active_turn.lock().await;
         let turn = active.get_or_insert_with(ActiveTurn::default);
         debug_assert!(turn.tasks.is_empty());
@@ -344,7 +349,7 @@ impl Session {
             .ok();
         let running_task = RunningTask {
             done,
-            handle: Arc::new(AbortOnDropHandle::new(handle)),
+            handle: AbortOnDropHandle::new(handle),
             kind: task_kind,
             task,
             cancellation_token,
@@ -364,6 +369,13 @@ impl Session {
     pub(crate) async fn maybe_start_turn_for_pending_work(self: &Arc<Self>) {
         self.maybe_start_turn_for_pending_work_with_sub_id(uuid::Uuid::new_v4().to_string())
             .await;
+    }
+
+    /// Starts queued user/mailbox work first; if that leaves the session idle, starts a goal
+    /// continuation turn using the same queued-input startup path.
+    pub(crate) async fn maybe_start_turn_for_pending_work_or_goal_continuation(self: &Arc<Self>) {
+        self.maybe_start_turn_for_pending_work().await;
+        goal_continuation::maybe_start_turn(self).await;
     }
 
     /// Starts a regular turn with the provided sub-id when pending work should wake an idle
@@ -398,9 +410,15 @@ impl Session {
 
     pub async fn abort_all_tasks(self: &Arc<Self>, reason: TurnAbortReason) {
         if let Some(mut active_turn) = self.take_active_turn().await {
+            let turn_context = active_turn
+                .tasks
+                .first()
+                .map(|(_, task)| Arc::clone(&task.turn_context));
             for task in active_turn.drain_tasks() {
                 self.handle_task_abort(task, reason.clone()).await;
             }
+            self.handle_thread_goal_task_abort(turn_context.as_deref(), reason.clone())
+                .await;
             // Let interrupted tasks observe cancellation before dropping pending approvals, or an
             // in-flight approval wait can surface as a model-visible rejection before TurnAborted.
             active_turn.clear_pending().await;
@@ -564,11 +582,19 @@ impl Session {
         });
         self.send_event(turn_context.as_ref(), event).await;
 
+        self.finish_thread_goal_turn(
+            turn_context.as_ref(),
+            should_clear_active_turn,
+            turn_tool_calls,
+        )
+        .await;
         if should_clear_active_turn {
             let session = Arc::clone(self);
             let _scheduler = tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async move {
-                    session.maybe_start_turn_for_pending_work().await;
+                    session
+                        .maybe_start_turn_for_pending_work_or_goal_continuation()
+                        .await;
                 });
             });
         }
