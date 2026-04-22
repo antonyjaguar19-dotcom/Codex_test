@@ -6,6 +6,8 @@ use std::sync::atomic::Ordering;
 use codex_app_server_protocol::JSONRPCErrorError;
 
 use crate::ExecServerRuntimePaths;
+use crate::client::http_client::ExecutorHttpClient;
+use crate::client::http_client::ExecutorPendingHttpBodyStream;
 use crate::protocol::ExecParams;
 use crate::protocol::ExecResponse;
 use crate::protocol::FsCopyParams;
@@ -22,6 +24,8 @@ use crate::protocol::FsRemoveParams;
 use crate::protocol::FsRemoveResponse;
 use crate::protocol::FsWriteFileParams;
 use crate::protocol::FsWriteFileResponse;
+use crate::protocol::HttpRequestParams;
+use crate::protocol::HttpRequestResponse;
 use crate::protocol::InitializeParams;
 use crate::protocol::InitializeResponse;
 use crate::protocol::ReadParams;
@@ -40,6 +44,7 @@ pub(crate) struct ExecServerHandler {
     session_registry: Arc<SessionRegistry>,
     notifications: RpcNotificationSender,
     session: StdMutex<Option<SessionHandle>>,
+    http_client: Arc<ExecutorHttpClient>,
     file_system: FileSystemHandler,
     initialize_requested: AtomicBool,
     initialized: AtomicBool,
@@ -53,6 +58,7 @@ impl ExecServerHandler {
     ) -> Self {
         Self {
             session_registry,
+            http_client: Arc::new(ExecutorHttpClient::new(notifications.clone())),
             notifications,
             session: StdMutex::new(None),
             file_system: FileSystemHandler::new(runtime_paths),
@@ -62,6 +68,7 @@ impl ExecServerHandler {
     }
 
     pub(crate) async fn shutdown(&self) {
+        self.http_client.shutdown().await;
         if let Some(session) = self.session() {
             session.detach().await;
         }
@@ -145,6 +152,24 @@ impl ExecServerHandler {
     ) -> Result<TerminateResponse, JSONRPCErrorError> {
         let session = self.require_initialized_for("exec")?;
         session.process().terminate(params).await
+    }
+
+    pub(crate) async fn http_request(
+        &self,
+        params: HttpRequestParams,
+    ) -> Result<(HttpRequestResponse, Option<ExecutorPendingHttpBodyStream>), JSONRPCErrorError>
+    {
+        self.require_initialized_for("http")?;
+        self.http_client.run_http_request(params).await
+    }
+
+    pub(crate) async fn start_http_body_stream(
+        self: &Arc<Self>,
+        pending_stream: ExecutorPendingHttpBodyStream,
+    ) {
+        self.http_client
+            .start_http_body_stream(pending_stream)
+            .await;
     }
 
     pub(crate) async fn fs_read_file(
@@ -241,6 +266,10 @@ impl ExecServerHandler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub(crate) async fn release_http_body_stream(&self, request_id: &str) {
+        self.http_client.release_http_body_stream(request_id).await;
     }
 }
 
