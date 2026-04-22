@@ -14,6 +14,7 @@ use anyhow::Result;
 use anyhow::anyhow;
 use codex_client::build_reqwest_client_with_custom_ca;
 use codex_config::types::McpServerEnvVar;
+use codex_exec_server::ExecServerClient;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::future::BoxFuture;
@@ -75,6 +76,8 @@ use crate::oauth::StoredOAuthTokens;
 use crate::stdio_server_launcher::StdioServerCommand;
 use crate::stdio_server_launcher::StdioServerLauncher;
 use crate::stdio_server_launcher::StdioServerTransport;
+use crate::streamable_http_remote_client::RemoteStreamableHttpClient;
+use crate::streamable_http_remote_client::RemoteStreamableHttpClientError;
 use crate::utils::apply_default_headers;
 use crate::utils::build_default_headers;
 use codex_config::types::OAuthCredentialsStoreMode;
@@ -107,12 +110,51 @@ fn build_http_client(default_headers: &HeaderMap) -> Result<reqwest::Client> {
     Ok(build_reqwest_client_with_custom_ca(builder)?)
 }
 
+fn build_streamable_http_client(
+    default_headers: HeaderMap,
+    placement: StreamableHttpClientPlacement,
+) -> Result<StreamableHttpTransportClient> {
+    match placement {
+        StreamableHttpClientPlacement::Local => {
+            let http_client = build_http_client(&default_headers)?;
+            Ok(StreamableHttpTransportClient::Local(
+                StreamableHttpResponseClient::new(http_client),
+            ))
+        }
+        StreamableHttpClientPlacement::Remote { exec_client } => {
+            Ok(StreamableHttpTransportClient::Remote(
+                RemoteStreamableHttpClient::new(exec_client, default_headers),
+            ))
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 enum StreamableHttpResponseClientError {
     #[error("streamable HTTP session expired with 404 Not Found")]
     SessionExpired404,
     #[error(transparent)]
     Reqwest(#[from] reqwest::Error),
+}
+
+#[derive(Clone)]
+enum StreamableHttpClientPlacement {
+    Local,
+    Remote { exec_client: ExecServerClient },
+}
+
+#[derive(Clone)]
+enum StreamableHttpTransportClient {
+    Local(StreamableHttpResponseClient),
+    Remote(RemoteStreamableHttpClient),
+}
+
+#[derive(Debug, thiserror::Error)]
+enum StreamableHttpTransportClientError {
+    #[error(transparent)]
+    Local(#[from] StreamableHttpResponseClientError),
+    #[error(transparent)]
+    Remote(#[from] RemoteStreamableHttpClientError),
 }
 
 impl StreamableHttpClient for StreamableHttpResponseClient {
@@ -303,15 +345,126 @@ impl StreamableHttpClient for StreamableHttpResponseClient {
     }
 }
 
+impl StreamableHttpClient for StreamableHttpTransportClient {
+    type Error = StreamableHttpTransportClientError;
+
+    async fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: rmcp::model::ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_token: Option<String>,
+    ) -> std::result::Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        match self {
+            Self::Local(client) => client
+                .post_message(uri, message, session_id, auth_token)
+                .await
+                .map_err(map_local_streamable_http_error),
+            Self::Remote(client) => client
+                .post_message(uri, message, session_id, auth_token)
+                .await
+                .map_err(map_remote_streamable_http_error),
+        }
+    }
+
+    async fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session: Arc<str>,
+        auth_token: Option<String>,
+    ) -> std::result::Result<(), StreamableHttpError<Self::Error>> {
+        match self {
+            Self::Local(client) => client
+                .delete_session(uri, session, auth_token)
+                .await
+                .map_err(map_local_streamable_http_error),
+            Self::Remote(client) => client
+                .delete_session(uri, session, auth_token)
+                .await
+                .map_err(map_remote_streamable_http_error),
+        }
+    }
+
+    async fn get_stream(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        last_event_id: Option<String>,
+        auth_token: Option<String>,
+    ) -> std::result::Result<
+        BoxStream<'static, std::result::Result<Sse, sse_stream::Error>>,
+        StreamableHttpError<Self::Error>,
+    > {
+        match self {
+            Self::Local(client) => client
+                .get_stream(uri, session_id, last_event_id, auth_token)
+                .await
+                .map_err(map_local_streamable_http_error),
+            Self::Remote(client) => client
+                .get_stream(uri, session_id, last_event_id, auth_token)
+                .await
+                .map_err(map_remote_streamable_http_error),
+        }
+    }
+}
+
+fn map_local_streamable_http_error(
+    error: StreamableHttpError<StreamableHttpResponseClientError>,
+) -> StreamableHttpError<StreamableHttpTransportClientError> {
+    map_streamable_http_error(error, StreamableHttpTransportClientError::Local)
+}
+
+fn map_remote_streamable_http_error(
+    error: StreamableHttpError<RemoteStreamableHttpClientError>,
+) -> StreamableHttpError<StreamableHttpTransportClientError> {
+    map_streamable_http_error(error, StreamableHttpTransportClientError::Remote)
+}
+
+fn map_streamable_http_error<FromError, ToError>(
+    error: StreamableHttpError<FromError>,
+    map_client_error: fn(FromError) -> ToError,
+) -> StreamableHttpError<ToError>
+where
+    FromError: std::error::Error + Send + Sync + 'static,
+    ToError: std::error::Error + Send + Sync + 'static,
+{
+    match error {
+        StreamableHttpError::Sse(error) => StreamableHttpError::Sse(error),
+        StreamableHttpError::Io(error) => StreamableHttpError::Io(error),
+        StreamableHttpError::Client(error) => StreamableHttpError::Client(map_client_error(error)),
+        StreamableHttpError::UnexpectedEndOfStream => StreamableHttpError::UnexpectedEndOfStream,
+        StreamableHttpError::UnexpectedServerResponse(error) => {
+            StreamableHttpError::UnexpectedServerResponse(error)
+        }
+        StreamableHttpError::UnexpectedContentType(error) => {
+            StreamableHttpError::UnexpectedContentType(error)
+        }
+        StreamableHttpError::ServerDoesNotSupportSse => {
+            StreamableHttpError::ServerDoesNotSupportSse
+        }
+        StreamableHttpError::ServerDoesNotSupportDeleteSession => {
+            StreamableHttpError::ServerDoesNotSupportDeleteSession
+        }
+        StreamableHttpError::TokioJoinError(error) => StreamableHttpError::TokioJoinError(error),
+        StreamableHttpError::Deserialize(error) => StreamableHttpError::Deserialize(error),
+        StreamableHttpError::TransportChannelClosed => StreamableHttpError::TransportChannelClosed,
+        StreamableHttpError::MissingSessionIdInResponse => {
+            StreamableHttpError::MissingSessionIdInResponse
+        }
+        StreamableHttpError::Auth(error) => StreamableHttpError::Auth(error),
+        StreamableHttpError::AuthRequired(error) => StreamableHttpError::AuthRequired(error),
+    }
+}
+
 enum PendingTransport {
     Stdio {
         transport: StdioServerTransport,
     },
     StreamableHttp {
-        transport: StreamableHttpClientTransport<StreamableHttpResponseClient>,
+        transport: StreamableHttpClientTransport<StreamableHttpTransportClient>,
     },
     StreamableHttpWithOAuth {
-        transport: StreamableHttpClientTransport<AuthClient<StreamableHttpResponseClient>>,
+        transport: StreamableHttpClientTransport<AuthClient<StreamableHttpTransportClient>>,
         oauth_persistor: OAuthPersistor,
     },
 }
@@ -339,6 +492,7 @@ enum TransportRecipe {
         http_headers: Option<HashMap<String, String>>,
         env_http_headers: Option<HashMap<String, String>>,
         store_mode: OAuthCredentialsStoreMode,
+        placement: StreamableHttpClientPlacement,
     },
 }
 
@@ -537,6 +691,50 @@ impl RmcpClient {
         env_http_headers: Option<HashMap<String, String>>,
         store_mode: OAuthCredentialsStoreMode,
     ) -> Result<Self> {
+        Self::new_streamable_http_client_with_placement(
+            server_name,
+            url,
+            bearer_token,
+            http_headers,
+            env_http_headers,
+            store_mode,
+            StreamableHttpClientPlacement::Local,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_remote_streamable_http_client(
+        server_name: &str,
+        url: &str,
+        bearer_token: Option<String>,
+        http_headers: Option<HashMap<String, String>>,
+        env_http_headers: Option<HashMap<String, String>>,
+        store_mode: OAuthCredentialsStoreMode,
+        exec_client: ExecServerClient,
+    ) -> Result<Self> {
+        Self::new_streamable_http_client_with_placement(
+            server_name,
+            url,
+            bearer_token,
+            http_headers,
+            env_http_headers,
+            store_mode,
+            StreamableHttpClientPlacement::Remote { exec_client },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn new_streamable_http_client_with_placement(
+        server_name: &str,
+        url: &str,
+        bearer_token: Option<String>,
+        http_headers: Option<HashMap<String, String>>,
+        env_http_headers: Option<HashMap<String, String>>,
+        store_mode: OAuthCredentialsStoreMode,
+        placement: StreamableHttpClientPlacement,
+    ) -> Result<Self> {
         let transport_recipe = TransportRecipe::StreamableHttp {
             server_name: server_name.to_string(),
             url: url.to_string(),
@@ -544,6 +742,7 @@ impl RmcpClient {
             http_headers,
             env_http_headers,
             store_mode,
+            placement,
         };
         let transport = Self::create_pending_transport(&transport_recipe).await?;
         Ok(Self {
@@ -895,6 +1094,7 @@ impl RmcpClient {
                 http_headers,
                 env_http_headers,
                 store_mode,
+                placement,
             } => {
                 let default_headers =
                     build_default_headers(http_headers.clone(), env_http_headers.clone())?;
@@ -919,6 +1119,7 @@ impl RmcpClient {
                         initial_tokens.clone(),
                         *store_mode,
                         default_headers.clone(),
+                        placement.clone(),
                     )
                     .await
                     {
@@ -945,9 +1146,8 @@ impl RmcpClient {
                             let http_config =
                                 StreamableHttpClientTransportConfig::with_uri(url.clone())
                                     .auth_header(access_token);
-                            let http_client = build_http_client(&default_headers)?;
                             let transport = StreamableHttpClientTransport::with_client(
-                                StreamableHttpResponseClient::new(http_client),
+                                build_streamable_http_client(default_headers, placement.clone())?,
                                 http_config,
                             );
                             Ok(PendingTransport::StreamableHttp { transport })
@@ -961,10 +1161,8 @@ impl RmcpClient {
                         http_config = http_config.auth_header(bearer_token);
                     }
 
-                    let http_client = build_http_client(&default_headers)?;
-
                     let transport = StreamableHttpClientTransport::with_client(
-                        StreamableHttpResponseClient::new(http_client),
+                        build_streamable_http_client(default_headers, placement.clone())?,
                         http_config,
                     );
                     Ok(PendingTransport::StreamableHttp { transport })
@@ -1084,12 +1282,16 @@ impl RmcpClient {
 
         error
             .error
-            .downcast_ref::<StreamableHttpError<StreamableHttpResponseClientError>>()
+            .downcast_ref::<StreamableHttpError<StreamableHttpTransportClientError>>()
             .is_some_and(|error| {
                 matches!(
                     error,
                     StreamableHttpError::Client(
-                        StreamableHttpResponseClientError::SessionExpired404
+                        StreamableHttpTransportClientError::Local(
+                            StreamableHttpResponseClientError::SessionExpired404
+                        ) | StreamableHttpTransportClientError::Remote(
+                            RemoteStreamableHttpClientError::SessionExpired404
+                        )
                     )
                 )
             })
@@ -1156,11 +1358,15 @@ async fn create_oauth_transport_and_runtime(
     initial_tokens: StoredOAuthTokens,
     credentials_store: OAuthCredentialsStoreMode,
     default_headers: HeaderMap,
+    placement: StreamableHttpClientPlacement,
 ) -> Result<(
-    StreamableHttpClientTransport<AuthClient<StreamableHttpResponseClient>>,
+    StreamableHttpClientTransport<AuthClient<StreamableHttpTransportClient>>,
     OAuthPersistor,
 )> {
     let http_client = build_http_client(&default_headers)?;
+    // TODO(aibrahim): teach OAuth bootstrap and refresh to use the same
+    // local/remote placement abstraction instead of always creating the local
+    // reqwest metadata client here.
     let mut oauth_state = OAuthState::new(url.to_string(), Some(http_client.clone())).await?;
 
     oauth_state
@@ -1178,7 +1384,10 @@ async fn create_oauth_transport_and_runtime(
         }
     };
 
-    let auth_client = AuthClient::new(StreamableHttpResponseClient::new(http_client), manager);
+    let auth_client = AuthClient::new(
+        build_streamable_http_client(default_headers, placement)?,
+        manager,
+    );
     let auth_manager = auth_client.auth_manager.clone();
 
     let transport = StreamableHttpClientTransport::with_client(
